@@ -7,27 +7,16 @@ import {
 } from '../game/donaChat';
 import { useReplySpeech } from '../game/chatSpeech';
 
-type SpeechRecInstance = {
-  lang: string;
-  interimResults: boolean;
-  continuous: boolean;
-  onresult: ((e: any) => void) | null;
-  onerror: ((e: any) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-};
-
-type SpeechRecCtor = new () => SpeechRecInstance;
-
-function getSpeechRecCtor(): SpeechRecCtor | null {
-  if (typeof window === 'undefined') return null;
-  const w = window as unknown as {
-    SpeechRecognition?: SpeechRecCtor;
-    webkitSpeechRecognition?: SpeechRecCtor;
-  };
-  return w.SpeechRecognition || w.webkitSpeechRecognition || null;
-}
+import {
+  canRecord,
+  getSpeechRecCtor,
+  micPermission,
+  MSG,
+  SpeechRecInstance,
+  startRecording,
+  transcribe,
+  voiceAvailable,
+} from '../game/voiceInput';
 
 export function DonaChat({
   open,
@@ -50,7 +39,10 @@ export function DonaChat({
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const recRef = useRef<SpeechRecInstance | null>(null);
-  const speechSupported = !!getSpeechRecCtor();
+  const speechSupported = voiceAvailable();
+  const recorderRef = useRef<{ stop: () => void } | null>(null);
+  const speechBroken = useRef(false); // זיהוי הדפדפן נפל בשגיאת שירות: בהמשך הביקור עוברים ישר להקלטה
+  const tapLock = useRef(0);
   const tts = useReplySpeech();
 
   useEffect(() => {
@@ -59,7 +51,7 @@ export function DonaChat({
 
   useEffect(() => {
     if (!open) {
-      recRef.current?.stop();
+      stopVoice();
       tts.stop();
       setListening(false);
       setSpeakingId(null);
@@ -83,9 +75,9 @@ export function DonaChat({
 
   useEffect(() => {
     return () => {
-      recRef.current?.stop();
+      stopVoice();
     };
-  }, []);
+  }, []); // eslint-disable-line
 
   const send = async (raw?: string) => {
     const text = (raw ?? input).trim();
@@ -117,60 +109,136 @@ export function DonaChat({
     }
   };
 
-  const toggleVoice = () => {
-    const Ctor = getSpeechRecCtor();
-    if (!Ctor) {
-      setVoiceNote('הדיבור הקולי נתמך בדפדפנים כמו Chrome ו־Safari. אפשר להקליד כאן בשמחה.');
-      return;
-    }
-    if (listening) {
-      recRef.current?.stop();
-      setListening(false);
-      return;
-    }
-    setVoiceNote('');
+  const stopVoice = () => {
+    const r = recRef.current;
+    recRef.current = null;
+    if (r) { r.onend = null; r.onerror = null; r.onresult = null; try { r.abort ? r.abort() : r.stop(); } catch { /* כבר נסגר */ } }
+    recorderRef.current?.stop();
+    recorderRef.current = null;
+    setListening(false);
+  };
+
+  // גיבוי: הקלטה ותמלול בשרת
+  const startRecorderPath = async () => {
     try {
-      const rec = new Ctor();
-      rec.lang = 'he-IL';
-      rec.interimResults = true;
-      rec.continuous = false;
-      let latest = '';
-      rec.onresult = (e: any) => {
-        let transcript = '';
-        let isFinal = false;
-        for (let i = 0; i < e.results.length; i++) {
-          transcript += e.results[i][0]?.transcript || '';
-          if (e.results[i].isFinal) isFinal = true;
-        }
-        latest = transcript.trim();
-        setInput(latest);
-        if (isFinal && latest) {
-          setListening(false);
-          rec.stop();
-          setInput('');
-          void send(latest);
-        }
-      };
-      rec.onerror = (e: any) => {
-        setListening(false);
-        if (e?.error === 'not-allowed' || e?.error === 'service-not-allowed') {
-          setVoiceNote('יש לאשר גישה למיקרופון בדפדפן כדי לדבר עם דונה, או להקליד שאלה.');
-        } else if (e?.error === 'no-speech') {
-          setVoiceNote('לא נקלט דיבור. נסי שוב או הקלידי את השאלה.');
-        } else {
-          setVoiceNote('לא הצלחנו להפעיל זיהוי קולי כרגע. אפשר להקליד כאן.');
-        }
-      };
-      rec.onend = () => {
-        setListening(false);
-      };
-      recRef.current = rec;
+      const r = await startRecording();
+      recorderRef.current = r;
       setListening(true);
-      rec.start();
-    } catch {
+      setVoiceNote(MSG.recording);
+      const blob = await r.done;
+      recorderRef.current = null;
       setListening(false);
-      setVoiceNote('הזיהוי הקולי אינו זמין כרגע בדפדפן זה. אפשר להקליד כאן.');
+      if (blob.size < 1200) { setVoiceNote(MSG.noSpeech); return; }
+      setVoiceNote(MSG.transcribing);
+      const text = await transcribe(blob);
+      if (!text) { setVoiceNote(MSG.noSpeech); return; }
+      setVoiceNote('');
+      void send(text);
+    } catch (e: any) {
+      recorderRef.current = null;
+      setListening(false);
+      const n = e?.name || '';
+      if (n === 'NotAllowedError' || n === 'SecurityError') setVoiceNote(MSG.denied);
+      else if (n === 'NotFoundError' || n === 'OverconstrainedError') setVoiceNote(MSG.noMic);
+      else if (n === 'NotReadableError' || n === 'AbortError') setVoiceNote(MSG.busy);
+      else setVoiceNote(MSG.sttFailed);
     }
+  };
+
+  // מסלול ראשי: זיהוי הדיבור של הדפדפן, עם ניסיון חוזר אחד בשגיאות חולפות
+  const startSpeechPath = (attempt = 0) => {
+    const Ctor = getSpeechRecCtor();
+    if (!Ctor) return void startRecorderPath();
+    let rec: SpeechRecInstance;
+    try {
+      rec = new Ctor();
+    } catch {
+      return canRecord() ? void startRecorderPath() : setVoiceNote(MSG.transient);
+    }
+    rec.lang = 'he-IL';
+    rec.interimResults = true;
+    rec.continuous = false;
+    rec.maxAlternatives = 1;
+    let latest = '';
+    let sent = false;
+    let failed = false;
+    rec.onresult = (e: any) => {
+      let transcript = '';
+      let isFinal = false;
+      for (let i = 0; i < e.results.length; i++) {
+        transcript += e.results[i][0]?.transcript || '';
+        if (e.results[i].isFinal) isFinal = true;
+      }
+      latest = transcript.trim();
+      setInput(latest);
+      if (isFinal && latest && !sent) {
+        sent = true;
+        stopVoice();
+        setInput('');
+        void send(latest);
+      }
+    };
+    rec.onerror = (e: any) => {
+      failed = true;
+      const err = e?.error || '';
+      recRef.current = null;
+      setListening(false);
+      if (err === 'not-allowed') {
+        setVoiceNote(MSG.denied);
+      } else if (err === 'audio-capture') {
+        setVoiceNote(MSG.noMic);
+      } else if (err === 'no-speech') {
+        setVoiceNote(MSG.noSpeech);
+      } else if (err === 'aborted' && attempt === 0) {
+        window.setTimeout(() => startSpeechPath(1), 300); // התנגשות עם מופע קודם: עוד ניסיון אחד
+      } else if (err === 'network' || err === 'service-not-allowed' || err === 'language-not-supported' || err === 'aborted' || err === 'bad-grammar') {
+        // שירות הזיהוי של הדפדפן לא זמין כרגע: אם אפשר, עוברים להקלטה ותמלול בשרת
+        if (canRecord()) { speechBroken.current = true; void startRecorderPath(); }
+        else if (err === 'network' && attempt === 0) window.setTimeout(() => startSpeechPath(1), 600);
+        else setVoiceNote(MSG.transient);
+      } else {
+        setVoiceNote(MSG.transient);
+      }
+    };
+    rec.onend = () => {
+      if (recRef.current === rec) recRef.current = null;
+      setListening(false);
+      if (!sent && !failed) {
+        if (latest) { sent = true; setInput(''); void send(latest); } // יש טקסט חלקי: שולחים אותו
+        else setVoiceNote(MSG.noSpeech);
+      }
+    };
+    recRef.current = rec;
+    try {
+      rec.start();
+      setListening(true);
+    } catch {
+      // InvalidStateError: מופע קודם עוד פתוח. סוגרים ומנסים שוב פעם אחת
+      recRef.current = null;
+      try { rec.abort ? rec.abort() : rec.stop(); } catch { /* */ }
+      if (attempt === 0) window.setTimeout(() => startSpeechPath(1), 350);
+      else if (canRecord()) void startRecorderPath();
+      else setVoiceNote(MSG.busy);
+    }
+  };
+
+  const toggleVoice = async () => {
+    if (listening || recRef.current || recorderRef.current) {
+      // עצירה: בהקלטה, העצירה שולחת את השאלה לתמלול
+      if (recorderRef.current) { recorderRef.current.stop(); return; }
+      const r = recRef.current;
+      if (r) { try { r.stop(); } catch { stopVoice(); } } else stopVoice();
+      setListening(false);
+      return;
+    }
+    const now = Date.now();
+    if (now - tapLock.current < 600) return; // נגיעה כפולה במסך מגע
+    tapLock.current = now;
+    if (!voiceAvailable()) { setVoiceNote(MSG.unsupported); return; }
+    setVoiceNote('');
+    if (await micPermission() === 'denied') { setVoiceNote(MSG.denied); return; }
+    if (getSpeechRecCtor() && !speechBroken.current) startSpeechPath(0);
+    else void startRecorderPath();
   };
 
   const speakReply = (msg: ChatMessage) => {
@@ -282,10 +350,10 @@ export function DonaChat({
           <button
             type="button"
             className={'dc-mic' + (listening ? ' on' : '') + (!speechSupported ? ' dim' : '')}
-            onClick={toggleVoice}
+            onClick={() => void toggleVoice()}
             aria-pressed={listening}
             aria-label={listening ? 'עצירת דיבור' : 'דיבור בעברית'}
-            title={speechSupported ? 'שאלו בקול בעברית' : 'הקלטה קולית אינה נתמכת בדפדפן זה'}
+            title={speechSupported ? 'שאלו בקול בעברית' : 'בדפדפן הזה אפשר רק להקליד'}
           >
             <span aria-hidden="true">{listening ? '⏹' : '🎙️'}</span>
           </button>

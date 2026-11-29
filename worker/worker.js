@@ -305,6 +305,53 @@ async function handleTts(request, env) {
   return cached;
 }
 
+// ---- /stt: תמלול שאלה קולית (גיבוי לזיהוי הדיבור של הדפדפן) ----
+const STT_MAX_BYTES = 1_500_000; // ~15 שניות opus/aac
+const STT_RATE_MIN_LIMIT = 6;
+const STT_RATE_HOUR_LIMIT = 40;
+const STT_PROMPT = 'תמללי במדויק את השאלה המדוברת בהקלטה (בדרך כלל בעברית). החזירי רק את הטקסט שנאמר, בלי הקדמה, בלי מירכאות ובלי תרגום. אם אין דיבור ברור, החזירי מחרוזת ריקה.';
+const sttBuckets = new Map();
+
+function checkSttRateLimit(ip) {
+  const now = Date.now();
+  let e = sttBuckets.get(ip);
+  if (!e) { e = { m: 0, mr: now + 60_000, h: 0, hr: now + 3_600_000 }; sttBuckets.set(ip, e); }
+  if (now > e.mr) { e.m = 0; e.mr = now + 60_000; }
+  if (now > e.hr) { e.h = 0; e.hr = now + 3_600_000; }
+  if (e.m >= STT_RATE_MIN_LIMIT || e.h >= STT_RATE_HOUR_LIMIT) return false;
+  e.m++; e.h++;
+  return true;
+}
+
+function toBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+async function handleStt(request, env) {
+  if (request.method !== 'POST') return jsonResponse({ error: 'Method not allowed' }, 405);
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+  if (!checkSttRateLimit(ip)) return jsonResponse({ error: 'STT quota exceeded' }, 429);
+  if (!env.GEMINI_API_KEY) return jsonResponse({ error: 'STT unavailable' }, 503);
+  const type = (request.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+  if (!/^audio\/(webm|mp4|aac|ogg|mpeg|wav|x-m4a)$/.test(type)) return jsonResponse({ error: 'Unsupported audio type' }, 415);
+  const buf = await request.arrayBuffer();
+  if (!buf.byteLength || buf.byteLength > STT_MAX_BYTES) return jsonResponse({ error: 'Audio empty or too large' }, 413);
+  const payload = {
+    contents: [{ role: 'user', parts: [{ inline_data: { mime_type: type, data: toBase64(buf) } }, { text: STT_PROMPT }] }],
+    generationConfig: { temperature: 0, maxOutputTokens: 200, thinkingConfig: { thinkingBudget: 0 } },
+  };
+  for (const model of MODELS) {
+    const res = await callGemini(env.GEMINI_API_KEY, model, payload, 12000);
+    if (res.ok) return jsonResponse({ text: res.text.replace(/^["'״]+|["'״]+$/g, '').trim().slice(0, 300) });
+    if (res.status === 502) return jsonResponse({ text: '' }); // אין דיבור: מודל החזיר ריק
+    if (res.status !== 503 && res.status !== 429 && res.status !== 404 && res.status !== 504) break;
+  }
+  return jsonResponse({ error: 'Upstream unavailable' }, 502);
+}
+
 export default {
   async fetch(request, env) {
     const origin = request.headers.get('Origin');
@@ -319,6 +366,9 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === '/tts') {
       return handleTts(request, env);
+    }
+    if (url.pathname === '/stt') {
+      return handleStt(request, env);
     }
 
     if (request.method !== 'POST') {
