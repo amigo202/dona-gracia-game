@@ -625,3 +625,7 @@ h1,h2,h3,h4,h5,p{margin:0}
  .cert-credit{flex:1 1 100%;max-width:none;justify-content:center;text-align:center;margin-top:6px}
  .cert-credit .school-credit-text{text-align:center}
 }
+
+/* בזמן הפתיחה: האתר מתחת לא מצויר (בלי סרטון הלולאה ובלי טשטושי רקע ברקע) */
+.game.intro-cover>.g-header,.game.intro-cover>.g-main,.game.intro-cover>.g-footer{content-visibility:hidden;visibility:hidden}
+.game.intro-cover .g-main video{display:none}

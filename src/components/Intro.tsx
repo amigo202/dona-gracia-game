@@ -42,6 +42,37 @@ export function timeline(cues: Cue[] = CFG.cues as Cue[]) {
   };
 }
 
+/** משחרר סרטון לגמרי: עוצר, מנתק את המקור ומפנה את זיכרון הפענוח והטקסטורה בכרטיס המסך */
+export function releaseVideo(v: HTMLVideoElement | null) {
+  if (!v) return;
+  try {
+    v.pause();
+    v.removeAttribute('src');
+    v.querySelectorAll('source').forEach(s => s.removeAttribute('src'));
+    v.load();
+  } catch { /* כבר שוחרר */ }
+}
+
+/** סרטון של שוט אחד. אם הוא נכשל או נתקע (אין התקדמות 2.5 שניות אחרי ניגון), מוצגת תמונת הפוסטר במקומו.
+    כשהשוט יוצא מהמסך הרכיב מוסר והסרטון משוחרר, כך שבסוף הפתיחה לא נשאר אף סרטון חי מעל המפה. */
+function ShotVideo({ src, poster, className, vref }: { src: string; poster: string; className: string; vref: (el: HTMLVideoElement | null) => void }) {
+  const el = useRef<HTMLVideoElement | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    const v = el.current; if (!v) return;
+    let last = -1, since = 0;
+    const id = window.setInterval(() => {
+      if (v.paused || v.ended) { since = 0; return; }
+      if (v.currentTime !== last) { last = v.currentTime; since = 0; return; }
+      if (++since >= 5) setFailed(true); // 5×500ms בלי התקדמות בזמן ניגון = תקוע
+    }, 500);
+    return () => { clearInterval(id); releaseVideo(v); };
+  }, []);
+  useEffect(() => { if (failed) { releaseVideo(el.current); vref(null); } }, [failed]); // eslint-disable-line
+  if (failed) return <img className={className.replace('dgp-vid', 'dgp-img dgp-vid')} src={poster} alt="" />;
+  return <video ref={x => { el.current = x; vref(x); }} className={className} src={src} poster={poster} muted playsInline preload="auto" onError={() => setFailed(true)} />;
+}
+
 export function shouldShowIntro(route: string) {
   if (typeof window === 'undefined') return false;
   if (/[?&]intro(=|&|$)/.test(location.search)) return true;
@@ -59,7 +90,7 @@ function curve(i: number) {
   return `M${p[0]} ${p[1]} Q${mx - dy * b} ${my + dx * b} ${q[0]} ${q[1]}`;
 }
 
-export function Intro({ onDone }: { onDone: () => void }) {
+export function Intro({ onDone, onLeave }: { onDone: () => void; onLeave?: () => void }) {
   const T = useMemo(() => timeline(), []);
   const cueList = CFG.cues as Cue[];
   const A = CFG.audio as { music: string | null; narration: string | null; musicNameAt: number; musicVolume: number; musicUnderNarration: number; narrationVolume: number; narrationAt?: number };
@@ -109,6 +140,7 @@ export function Intro({ onDone }: { onDone: () => void }) {
       if (dv.readyState >= 2 && t < (dv.duration || 99) - 0.1 && Math.abs(dv.currentTime - t) > 0.25) { try { dv.currentTime = t; } catch { /* */ } }
       if (dv.paused && t < (dv.duration || 99) - 0.1) dv.play().catch(() => { /* */ });
     } else if (t > end + 1 && !dv.paused) dv.pause();
+    if (t > end + 2.5) releaseVideo(dv);
   }, [t]); // eslint-disable-line
   useEffect(() => { if (reduce) return; const id = window.setTimeout(begin, 1500); return () => clearTimeout(id); }, []); // eslint-disable-line
   useEffect(() => () => { cancelAnimationFrame(raf.current); music.current?.pause(); narr.current?.pause(); }, []);
@@ -192,13 +224,15 @@ export function Intro({ onDone }: { onDone: () => void }) {
     const id = window.setInterval(() => { k++; as.forEach((a, i) => { a.volume = Math.max(0, v0[i] * (1 - k / 10)); }); if (k >= 10) { clearInterval(id); as.forEach(a => a.pause()); } }, 80);
   };
   const close = () => {
-    if (leaving) return; setLeaving(true);
+    if (leaving) return; setLeaving(true); onLeave?.();
     vids.current.forEach(v => v?.pause()); fadeOutAudio();
     window.setTimeout(onDone, reduce ? 0 : 900);
   };
   useEffect(() => { const k = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); }; addEventListener('keydown', k); return () => removeEventListener('keydown', k); });
 
   const on = (r: R) => t >= r[0] && t < r[1];
+  // שוט נמצא בעץ רק סביב הזמן שלו (טעינה מוקדמת לפניו, ודעיכה אחריו). כך בסוף הפתיחה נשארת רק המפה בלי סרטונים ותמונות ענק מתחתיה
+  const live = (r: R, pre = 5, post = 2.5) => reduce || (t >= r[0] - pre && t < r[1] + post);
   const run = (a: number) => rolling && t >= a;
   const vb = narrow ? '52 50 676 352' : '0 0 800 450';
   const goOn = t >= T.go;
@@ -206,7 +240,7 @@ export function Intro({ onDone }: { onDone: () => void }) {
 
   return <div className={'dgp' + (rolling ? ' rolling' : '') + (leaving ? ' out' : '') + (reduce ? ' still' : '')} dir="rtl" lang="he" role="dialog" aria-modal="true" aria-label="פתיחה: מסע בעקבות דונה גרציה" data-t={t}>
     {/* שוט 1: שולחן המכתבים לאור הנר. המכתב "נפתח" לבד: אור חם מתפשט מהחותם והמצלמה נכנסת פנימה */}
-    <div className={'dgp-shot desk' + (reduce || on(T.shots.desk) ? ' on' : '') + (run(0) ? ' run' : '') + (opened ? ' opened' : '')}>
+    {!reduce && t < T.shots.desk[1] + 3 && <div className={'dgp-shot desk' + (on(T.shots.desk) ? ' on' : '') + (run(0) ? ' run' : '') + (opened ? ' opened' : '')}>
       {/* סרטון השולחן: מקודד מראש באורך השוט (≈18.3 שניות, ההאטה כבר בפנים), מתנגן 1:1 עם ציר הזמן */}
       <video ref={deskVid} className="dgp-img desk-img" poster={`${AUDIO_BASE}desk.jpg`} muted playsInline preload="auto" onLoadedData={begin}>
         <source src={`${AUDIO_BASE}desk.webm`} type="video/webm" />
@@ -214,36 +248,37 @@ export function Intro({ onDone }: { onDone: () => void }) {
       </video>
       <div className="dgp-dust" aria-hidden="true" />
       <div className="dgp-shade desk" />
-    </div>
+    </div>}
     {/* שוט 2: הגב שלה מול החלון */}
-    <div className={'dgp-shot' + (on(T.shots.back) ? ' on' : '') + (run(T.shots.back[0]) ? ' run' : '')}>
+    {live(T.shots.back) && <div className={'dgp-shot' + (on(T.shots.back) ? ' on' : '') + (run(T.shots.back[0]) ? ' run' : '')}>
       <img className="dgp-img kb-in" src={backImg} alt="" />
       <div className="dgp-shade low" />
-    </div>
+    </div>}
     {/* שוט 3: הספינה */}
-    <div className={'dgp-shot' + (on(T.shots.ship) ? ' on' : '') + (run(T.shots.ship[0]) ? ' run' : '')}>
-      <video ref={el => (vids.current[0] = el)} className="dgp-vid kb-v ship" src={`${DATA}videos/opening.mp4`} poster={`${DATA}videos/opening.jpg`} muted playsInline preload="auto" />
+    {live(T.shots.ship, 30) && <div className={'dgp-shot' + (on(T.shots.ship) ? ' on' : '') + (run(T.shots.ship[0]) ? ' run' : '')}>
+      <ShotVideo vref={el => (vids.current[0] = el)} className="dgp-vid kb-v ship" src={`${DATA}videos/opening.mp4`} poster={`${DATA}videos/opening.jpg`} />
       <div className="dgp-shade low" />
-    </div>
+    </div>}
     {/* שש הערים */}
-    {CITIES.map((c, i) => <div key={c.v} className={'dgp-shot city' + (on(cityR(i)) ? ' on' : '') + (run(cityR(i)[0]) ? ' run' : '')}>
-      <video ref={el => (vids.current[i + 1] = el)} className={'dgp-vid ' + (i % 2 ? 'kb-v2' : 'kb-v')} src={`${DATA}videos/${c.v}.mp4`} poster={`${DATA}videos/${c.v}.jpg`} muted playsInline preload="auto" />
+    {CITIES.map((c, i) => live(cityR(i), 8, 1.8) && <div key={c.v} className={'dgp-shot city' + (on(cityR(i)) ? ' on' : '') + (run(cityR(i)[0]) ? ' run' : '')}>
+      <ShotVideo vref={el => (vids.current[i + 1] = el)} className={'dgp-vid ' + (i % 2 ? 'kb-v2' : 'kb-v')} src={`${DATA}videos/${c.v}.mp4`} poster={`${DATA}videos/${c.v}.jpg`} />
       <div className="dgp-shade low" />
     </div>)}
     {/* שוט 5: שוב הגב, השם בזהב */}
-    <div className={'dgp-shot' + (on(T.shots.name) ? ' on' : '') + (run(T.shots.name[0]) ? ' run' : '')}>
+    {live(T.shots.name) && <div className={'dgp-shot' + (on(T.shots.name) ? ' on' : '') + (run(T.shots.name[0]) ? ' run' : '')}>
       <img className="dgp-img kb-out" src={backImg} alt="" />
       <div className="dgp-shade name" />
-    </div>
+    </div>}
     {/* שוט 6: המפה */}
     <div className={'dgp-shot map' + (on(T.shots.map) || reduce ? ' on' : '') + (run(T.route) || reduce ? ' run' : '')}>
       <div className="dgp-mapwrap">
         <svg className="dgp-map" viewBox={vb} preserveAspectRatio="xMidYMid meet" aria-hidden="true">
-          <defs><filter id="dgpglow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="3" result="b" /><feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge></filter></defs>
           <g className="dgp-cam"><g className="dgp-land">{LAND.map((d, i) => <path key={i} d={d} />)}</g>
           {GEO.slice(0, -1).map((_, i) => <g key={i}>
             <path d={curve(i)} className={'dgp-rbase' + (i === 4 ? ' vision' : '')} />
-            <path d={curve(i)} pathLength={1} className={'dgp-route' + (i === 4 ? ' vision' : '')} filter="url(#dgpglow)" style={{ transitionDelay: `${i * SEG}s` }} />
+            {/* הילה בלי פילטר SVG: קו רחב ושקוף מתחת לקו. פילטר טשטוש על קווים שמונפשים בתוך זום מצלמה גרם לקריסת אריחים במסכי מגע גדולים */}
+            <path d={curve(i)} pathLength={1} className={'dgp-route glow' + (i === 4 ? ' vision' : '')} style={{ transitionDelay: `${i * SEG}s` }} />
+            <path d={curve(i)} pathLength={1} className={'dgp-route' + (i === 4 ? ' vision' : '')} style={{ transitionDelay: `${i * SEG}s` }} />
           </g>)}
           {GEO.map((g, i) => {
             const up = i === 3 ? 26 : i === 0 ? 6 : -16, lx = i === 0 ? 14 : 0;
@@ -259,16 +294,17 @@ export function Intro({ onDone }: { onDone: () => void }) {
       </div>
     </div>
 
-    <div className="dgp-grain" aria-hidden="true" />
+    {(reduce || t < T.shots.map[0] + 1.5) && <div className="dgp-grain" aria-hidden="true" />}
 
     {/* כותרות: כל משפט קריינות מופיע ככותרת אחת, מסונכרן לקול. טקסט אחד בכל רגע, באותו סגנון ובאותו מקום */}
     <div className="dgp-titles" aria-live="polite">
-      <div className={'dgp-card' + (on(T.welcome) ? ' in' : '')}>
+      {(reduce || t < T.welcome[1] + 2) && <div className={'dgp-card' + (on(T.welcome) ? ' in' : '')}>
         <i className="rule" /><h2>ברוכות הבאות למסע</h2><p className="dgp-kick">מסע בעקבות דונה גרציה</p><i className="rule" />
-      </div>
+      </div>}
       {cueList.map((c, i) => {
         const next = cueList[i + 1];
         const until = Math.min(c.end + 0.7, next ? next.start - 0.35 : c.end + 0.7, c.id === 'n14' ? T.go - 0.2 : 999);
+        if (!reduce && (t < c.start - 2 || t > until + 2)) return null;
         return <div key={c.id} className={'dgp-card' + (c.id === 'n12' ? ' name' : '') + (on([c.start - 0.2, until]) ? ' in' : '')}>
           <h2>{rich(c.title || c.text)}</h2>{c.kicker && <p className="dgp-kick">{c.kicker}</p>}
         </div>;

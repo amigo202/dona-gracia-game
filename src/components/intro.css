@@ -9,7 +9,7 @@
 .dgp-shot.on{opacity:1;transition-duration:2s}
 .dgp-shot.city{transition-duration:1.2s}
 .dgp-shot.city.on{transition-duration:1.2s}
-.dgp-img,.dgp-vid{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:47% 42%;will-change:transform}
+.dgp-img,.dgp-vid{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:47% 42%}
 .dgp-vid{object-position:50% 50%;filter:saturate(.9) contrast(1.05)}
 .dgp-shot.run .kb-in{animation:kbIn 11s cubic-bezier(.25,.1,.25,1) forwards}
 .dgp-shot.run .kb-out{animation:kbOut 9s cubic-bezier(.25,.1,.25,1) forwards}
@@ -58,9 +58,11 @@
 .dgp-rbase{fill:none;stroke:#e2c27e22;stroke-width:1.4}
 .dgp-rbase.vision{stroke-dasharray:3 5}
 .dgp-route{fill:none;stroke:#f3d48b;stroke-width:2.4;stroke-linecap:round;stroke-dasharray:1;stroke-dashoffset:1;transition:stroke-dashoffset .72s cubic-bezier(.5,0,.5,1)}
+.dgp-route.glow{stroke:#f3d48b38;stroke-width:7}
 .dgp-route.vision{stroke-dasharray:.012 .02;stroke-dashoffset:0;opacity:0;transition:opacity 1s ease}
 .dgp-shot.run .dgp-route{stroke-dashoffset:0}
 .dgp-shot.run .dgp-route.vision{opacity:1}
+.dgp-shot.run .dgp-route.glow.vision{opacity:.5}
 .dgp-pin{opacity:0;transition:opacity .6s ease}
 .dgp-shot.run .dgp-pin{opacity:1}
 .dgp-pin .ring{fill:#f3d48b22;stroke:#f3d48b66;stroke-width:1}

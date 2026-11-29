@@ -634,6 +634,9 @@ export function App() {
   const [route, go] = useHashRoute(); const g = useGame();
   const idx = SLUGS.indexOf(route);
   const [intro, setIntro] = useState(() => shouldShowIntro(route));
+  // בזמן הפתיחה האתר שמתחתיה לא מצויר בכלל (חוסך זיכרון גרפי במסכים גדולים); חוזר ברגע שהפתיחה מתחילה להיעלם
+  const [introCover, setIntroCover] = useState(intro);
+  useEffect(() => { if (intro) setIntroCover(true); }, [intro]);
   const [chatOpen, setChatOpen] = useState(false);
 
   useEffect(() => {
@@ -665,7 +668,7 @@ export function App() {
   const activeSlug = idx >= 0 ? SLUGS[idx] : undefined;
 
   return (
-    <div className="game" dir="rtl" lang="he">
+    <div className={'game' + (intro && introCover ? ' intro-cover' : '')} dir="rtl" lang="he">
       <a className="skip" href="#main-content" onClick={e => { e.preventDefault(); document.getElementById('main-content')?.focus(); }}>דילוג לתוכן</a>
       <Header go={go} onReplay={() => setIntro(true)} onChat={() => setChatOpen(true)} />
       <div id="main-content" tabIndex={-1} className="g-main">{view}</div>
@@ -687,7 +690,7 @@ export function App() {
         onClose={() => setChatOpen(false)}
         stationSlug={activeSlug}
       />
-      {intro && <Intro onDone={() => { setIntro(false); window.scrollTo(0, 0); }} />}
+      {intro && <Intro onLeave={() => setIntroCover(false)} onDone={() => { setIntro(false); setIntroCover(false); window.scrollTo(0, 0); }} />}
     </div>
   );
 }
