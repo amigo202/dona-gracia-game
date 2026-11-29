@@ -1,5 +1,20 @@
 const ALLOWED_ORIGIN = 'https://amigo202.github.io';
-const MODELS = ['gemini-3.8-flash', 'gemini-3-flash-preview', 'gemini-3.1-flash-lite'];
+// סדר המודלים. 29.11: המפתח בשכבה החינמית של Google; ל-gemini-3.8-flash ול-gemini-3-flash יש רק 20 בקשות ביום לכל מודל,
+// ו-gemini-3.1-flash-lite עמוס (503/timeouts). לכן: קודם 3.8-flash (איכות, כל עוד יש מכסה), ואחריו מודלי lite יציבים.
+// מודל שמחזיר 429 "מושבת" בזיכרון ה-isolate עד זמן ה-retry ש-Google מחזירה, כדי לא לבזבז עליו זמן בכל בקשה.
+// (gemini-flash-lite-latest הוא כינוי ל-3.5-flash-lite וחולק איתו מכסה, ולכן לא ברשימה.)
+// 3.1-flash-lite לפני 3.5-flash-lite: בבדיקה 3.5-flash-lite קטע תשובות, שתל אותיות בערבית ותמלל את הדגימה לא נכון.
+const MODELS = ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3-flash-preview'];
+const STT_MODELS = ['gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'];
+// 3.5-flash-lite דוחה thinkingBudget: 0 ב-400 INVALID_ARGUMENT; אצלו משתמשים ב-thinkingLevel.
+const THINKING_LEVEL_MODELS = /^gemini-3\.5-flash-lite$/;
+
+function payloadFor(model, payload) {
+  const gc = payload.generationConfig;
+  if (!gc || !gc.thinkingConfig || !THINKING_LEVEL_MODELS.test(model)) return payload;
+  // מכסת הפלט כוללת את טוקני החשיבה, ולכן מעלים אותה כדי שהתשובה לא תיחתך באמצע (MAX_TOKENS)
+  return { ...payload, generationConfig: { ...gc, maxOutputTokens: Math.max(1500, gc.maxOutputTokens || 0), thinkingConfig: { thinkingLevel: 'minimal' } } };
+}
 const MAX_BODY_BYTES = 16 * 1024;
 const MAX_MESSAGE_LEN = 500;
 const MAX_HISTORY_TURNS = 6;
@@ -105,8 +120,9 @@ function corsHeaders() {
   };
 }
 
-function jsonResponse(data, status = 200) {
-  return new Response(JSON.stringify(data), {
+function jsonResponse(data, status = 200, diag = null) {
+  const body = diag ? { ...data, diag } : data;
+  return new Response(JSON.stringify(body), {
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
@@ -115,36 +131,87 @@ function jsonResponse(data, status = 200) {
   });
 }
 
-async function callGemini(apiKey, model, payload, timeoutMs = 8000) {
+function scrub(t) {
+  return String(t || '').replace(/key=[^&\s"]+/g, 'key=***').slice(0, 300);
+}
+
+const tripped = new Map(); // model -> עד מתי לא לנסות (ms)
+
+function retryDelayMs(errJson) {
+  const d = (errJson?.details || []).find(x => String(x['@type'] || '').endsWith('RetryInfo'));
+  const sec = d && parseFloat(String(d.retryDelay || '').replace('s', ''));
+  return Number.isFinite(sec) && sec > 0 ? Math.min(sec, 6 * 3600) * 1000 : 60_000;
+}
+
+async function callGemini(apiKey, model, payload, timeoutMs = 8000, diag = null) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const t0 = Date.now();
+  const note = x => { const e = { model, ms: Date.now() - t0, ...x }; console.log('gemini', JSON.stringify(e)); if (diag) diag.push(e); };
   try {
     const resp = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(payloadFor(model, payload)),
         signal: controller.signal,
       },
     );
     if (!resp.ok) {
+      const raw = await resp.text().catch(() => '');
+      let err = null;
+      try { err = JSON.parse(raw).error; } catch { /* */ }
+      if (resp.status === 429) tripped.set(model, Date.now() + retryDelayMs(err));
+      note({ status: resp.status, err: err ? `${err.status || ''} ${scrub(err.message).slice(0, 160)}` : scrub(raw) });
       return { ok: false, status: resp.status };
     }
     const data = await resp.json();
-    const parts = data?.candidates?.[0]?.content?.parts || [];
+    const cand = data?.candidates?.[0];
+    const parts = cand?.content?.parts || [];
     const text = parts
       .filter(p => !p.thought && typeof p.text === 'string')
       .map(p => p.text)
       .join('')
       .trim();
-    if (!text) return { ok: false, status: 502 };
+    note({ status: 200, finish: cand?.finishReason || data?.promptFeedback?.blockReason || null, len: text.length });
+    if (!text) return { ok: false, status: 502, empty: true, finish: cand?.finishReason || null };
     return { ok: true, text, model };
-  } catch {
+  } catch (e) {
+    note({ status: 'timeout', err: scrub(e && e.name) });
     return { ok: false, status: 504 };
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** מנסה מודלים לפי הסדר, מדלג על מודלים מושבתים (429), ועושה סבב שני עם backoff אם כולם היו עמוסים (503/timeout).
+    deadlineMs שומר שהתשובה תגיע לפני שהדפדפן מוותר. */
+async function generateWithFallback(apiKey, models, payload, { timeoutMs = 8000, deadlineMs = 22000, diag = null, emptyIsFinal = false } = {}) {
+  const start = Date.now();
+  let lastEmpty = null;
+  for (let round = 0; round < 2; round++) {
+    let transient = false;
+    for (const model of models) {
+      const until = tripped.get(model);
+      if (until && until > Date.now()) { if (diag) diag.push({ model, skipped: 'quota' }); continue; }
+      const left = deadlineMs - (Date.now() - start);
+      if (left < 1500) return { ok: false, status: 504, lastEmpty };
+      const res = await callGemini(apiKey, model, payload, Math.min(timeoutMs, left - 500), diag);
+      if (res.ok) return res;
+      if (res.empty) { lastEmpty = res; if (emptyIsFinal) return res; continue; } // SAFETY/ריק: מודל אחר
+      if (res.status === 503 || res.status === 504 || res.status === 500) transient = true;
+      if (res.status === 400 && payload.generationConfig?.thinkingConfig) {
+        // מודל שלא מכיר את הגדרת החשיבה: ניסיון אחד בלעדיה
+        const { thinkingConfig, ...gc } = payload.generationConfig;
+        const r2 = await callGemini(apiKey, model, { ...payload, generationConfig: gc }, Math.min(timeoutMs, deadlineMs - (Date.now() - start) - 500), diag);
+        if (r2.ok) return r2;
+      }
+    }
+    if (!transient) break;
+    await new Promise(r => setTimeout(r, 600 + Math.random() * 400));
+  }
+  return { ok: false, status: 502, lastEmpty };
 }
 
 const TTS_MODEL = 'gemini-3.8-flash-tts';
@@ -309,7 +376,7 @@ async function handleTts(request, env) {
 const STT_MAX_BYTES = 1_500_000; // ~15 שניות opus/aac
 const STT_RATE_MIN_LIMIT = 6;
 const STT_RATE_HOUR_LIMIT = 40;
-const STT_PROMPT = 'תמללי במדויק את השאלה המדוברת בהקלטה (בדרך כלל בעברית). החזירי רק את הטקסט שנאמר, בלי הקדמה, בלי מירכאות ובלי תרגום. אם אין דיבור ברור, החזירי מחרוזת ריקה.';
+const STT_PROMPT = 'תמללי במדויק את השאלה המדוברת בהקלטה (בדרך כלל בעברית). ההקשר: תלמידות שואלות את דונה גרציה נשיא (1510–1569) על חייה ועל המסע שלה: ליסבון, אנטוורפן, ונציה, פרארה, איסטנבול (קושטא) וטבריה, דון יוסף נשיא, בריאנדה, האינקוויזיציה, תנ״ך פרארה. שמות אלה נכתבים כך. החזירי רק את הטקסט שנאמר, בלי הקדמה, בלי מירכאות ובלי תרגום. אם אין דיבור ברור, החזירי מחרוזת ריקה.';
 const sttBuckets = new Map();
 
 function checkSttRateLimit(ip) {
@@ -343,13 +410,11 @@ async function handleStt(request, env) {
     contents: [{ role: 'user', parts: [{ inline_data: { mime_type: type, data: toBase64(buf) } }, { text: STT_PROMPT }] }],
     generationConfig: { temperature: 0, maxOutputTokens: 200, thinkingConfig: { thinkingBudget: 0 } },
   };
-  for (const model of MODELS) {
-    const res = await callGemini(env.GEMINI_API_KEY, model, payload, 12000);
-    if (res.ok) return jsonResponse({ text: res.text.replace(/^["'״]+|["'״]+$/g, '').trim().slice(0, 300) });
-    if (res.status === 502) return jsonResponse({ text: '' }); // אין דיבור: מודל החזיר ריק
-    if (res.status !== 503 && res.status !== 429 && res.status !== 404 && res.status !== 504) break;
-  }
-  return jsonResponse({ error: 'Upstream unavailable' }, 502);
+  const diag = request.headers.get('X-DG-Diag') === '1' ? [] : null;
+  const res = await generateWithFallback(env.GEMINI_API_KEY, STT_MODELS, payload, { timeoutMs: 6000, deadlineMs: 17000, diag });
+  if (res.ok) return jsonResponse({ text: res.text.replace(/^["'״]+|["'״]+$/g, '').trim().slice(0, 300) }, 200, diag);
+  if (res.lastEmpty && res.lastEmpty.finish === 'STOP') return jsonResponse({ text: '' }, 200, diag); // אין דיבור: המודל החזיר ריק
+  return jsonResponse({ error: 'Upstream unavailable' }, 502, diag);
 }
 
 export default {
@@ -439,24 +504,19 @@ export default {
         thinkingConfig: { thinkingBudget: 0 },
       },
       safetySettings: [
-        { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_MEDIUM_AND_ABOVE' },
-        { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_MEDIUM_AND_ABOVE' },
-        { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_MEDIUM_AND_ABOVE' },
-        { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_MEDIUM_AND_ABOVE' },
+        { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_ONLY_HIGH' },
+        { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_ONLY_HIGH' },
+        { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_ONLY_HIGH' },
+        { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_ONLY_HIGH' },
       ],
     };
 
-    for (const model of MODELS) {
-      const timeoutMs = model === 'gemini-3.8-flash' ? 6000 : 10000;
-      const res = await callGemini(env.GEMINI_API_KEY, model, geminiPayload, timeoutMs);
-      if (res.ok) {
-        return jsonResponse({ reply: res.text, model: res.model });
-      }
-      if (res.status !== 503 && res.status !== 429 && res.status !== 404 && res.status !== 504) {
-        break;
-      }
+    const diag = request.headers.get('X-DG-Diag') === '1' ? [] : null;
+    const res = await generateWithFallback(env.GEMINI_API_KEY, MODELS, geminiPayload, { timeoutMs: 8000, deadlineMs: 22000, diag });
+    if (res.ok) {
+      return jsonResponse({ reply: res.text, model: res.model }, 200, diag);
     }
 
-    return jsonResponse({ error: 'Upstream unavailable' }, 502);
+    return jsonResponse({ error: 'Upstream unavailable' }, 502, diag);
   },
 };
