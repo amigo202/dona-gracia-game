@@ -260,7 +260,7 @@ export function Intro({ onDone, onLeave }: { onDone: () => void; onLeave?: () =>
       <div className="dgp-shade low" />
     </div>}
     {/* שש הערים */}
-    {CITIES.map((c, i) => live(cityR(i), 8, 1.8) && <div key={c.v} className={'dgp-shot city' + (on(cityR(i)) ? ' on' : '') + (run(cityR(i)[0]) ? ' run' : '')}>
+    {CITIES.map((c, i) => live(cityR(i), 4.5, 1.8) && <div key={c.v} className={'dgp-shot city' + (on(cityR(i)) ? ' on' : '') + (run(cityR(i)[0]) ? ' run' : '')}>
       <ShotVideo vref={el => (vids.current[i + 1] = el)} className={'dgp-vid ' + (i % 2 ? 'kb-v2' : 'kb-v')} src={`${DATA}videos/${c.v}.mp4`} poster={`${DATA}videos/${c.v}.jpg`} />
       <div className="dgp-shade low" />
     </div>)}
