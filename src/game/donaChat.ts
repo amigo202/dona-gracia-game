@@ -1,5 +1,6 @@
 import screens from '../screens.json';
 import { extra } from './extra';
+import { curatedAnswer } from './curated';
 import { SLUGS } from './store';
 
 export type ChatRole = 'user' | 'dona';
@@ -150,40 +151,53 @@ export function localDonaReply(question: string, stationSlug?: string): string {
   return stationFallback(stationSlug);
 }
 
+export type AskResult = { reply: string; mode: 'remote' | 'curated' | 'local' | 'busy'; reason?: 'rate' | 'busy' | 'network' };
+
+export const BUSY_REPLY = 'סליחה, אני צריכה עוד רגע לחשוב. השרת עמוס כרגע, ולא קרתה שום תקלה אצלך. לחצי "שליחה חוזרת", או נסי שאלה אחרת.';
+export const OFFLINE_REPLY = 'נראה שאין חיבור יציב לאינטרנט, ולכן איני יכולה לענות כרגע. בדקי את החיבור ולחצי "שליחה חוזרת".';
+
+const wait = (ms: number) => new Promise(r => setTimeout(r, ms));
+
 export async function askDona(
   question: string,
   history: ChatMessage[],
   stationSlug?: string,
-): Promise<{ reply: string; mode: 'remote' | 'local' }> {
+): Promise<AskResult> {
+  // שאלות ההצעה: תשובה מוכנה ומאומתת, מיד ובלי שרת
+  const canned = curatedAnswer(question);
+  if (canned) return { reply: canned, mode: 'curated' };
+
   const endpoint = getChatEndpoint();
-  if (endpoint) {
+  if (!endpoint) return { reply: localDonaReply(question, stationSlug), mode: 'local' };
+
+  const body = JSON.stringify({
+    message: question,
+    station: stationSlug || null,
+    history: history.slice(-6).map(m => ({ role: m.role === 'dona' ? 'assistant' : 'user', content: m.text })),
+  });
+  let reason: AskResult['reason'] = 'busy';
+  // עד 3 ניסיונות: שגיאות חולפות של המודל (עומס/מכסה) נפתרות בדרך כלל בניסיון חוזר
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) await wait(attempt === 1 ? 900 : 2200);
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 26000);
     try {
-      const resp = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: question,
-          station: stationSlug || null,
-          history: history.slice(-6).map(m => ({
-            role: m.role === 'dona' ? 'assistant' : 'user',
-            content: m.text,
-          })),
-        }),
-      });
+      const resp = await fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal: ctl.signal });
+      clearTimeout(timer);
       if (resp.ok) {
         const data = await resp.json();
-        const text =
-          data?.reply ||
-          data?.answer ||
-          data?.text ||
-          data?.choices?.[0]?.message?.content;
-        if (typeof text === 'string' && text.trim()) {
-          return { reply: text.trim(), mode: 'remote' };
-        }
+        const text = data?.reply || data?.answer || data?.text || data?.choices?.[0]?.message?.content;
+        if (typeof text === 'string' && text.trim()) return { reply: text.trim(), mode: 'remote' };
+        reason = 'busy';
+        continue;
       }
+      if (resp.status === 429) { reason = 'rate'; await wait(2500); continue; }
+      reason = 'busy'; // 5xx: השרת או המודל עמוסים
     } catch {
-      /* חזרה למענה מבוסס־מקורות במקרה שהשרת לא זמין */
+      clearTimeout(timer);
+      reason = typeof navigator !== 'undefined' && navigator.onLine === false ? 'network' : 'busy';
     }
   }
-  return { reply: localDonaReply(question, stationSlug), mode: 'local' };
+  // לא עונים תשובה גנרית שגויה מהכללים המקומיים: הודעה ברורה + שליחה חוזרת
+  return { reply: reason === 'network' ? OFFLINE_REPLY : BUSY_REPLY, mode: 'busy', reason };
 }
