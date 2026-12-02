@@ -76,13 +76,17 @@ export const MSG = {
   busy: 'המיקרופון עוד נסגר מהפעם הקודמת. נסו שוב בעוד שנייה.',
   transient: 'הזיהוי הקולי לא הצליח הפעם. נסו שוב, או הקלידו את השאלה.',
   sttFailed: 'לא הצלחתי להבין את ההקלטה. נסו שוב לאט יותר, או הקלידו את השאלה.',
+  sttBusy: 'שירות התמלול עמוס כרגע, ולא קרתה שום תקלה אצלכם. אפשר ללחוץ "שליחה חוזרת" על אותה הקלטה, או להקליד את השאלה.',
+  sttRate: 'יש כרגע הרבה בקשות בבת אחת. המתינו חצי דקה ולחצו "שליחה חוזרת", או הקלידו את השאלה.',
+  sttNetwork: 'אין חיבור יציב לאינטרנט. בדקו את החיבור ולחצו "שליחה חוזרת", או הקלידו את השאלה.',
+  tooQuiet: 'המיקרופון כמעט לא קלט קול. דברו קרוב למסך, בקול ברור, ונסו שוב.',
   unsupported: 'בדפדפן הזה אין אפשרות לדבר עם דונה. אפשר להקליד כאן בשמחה, או לפתוח את האתר ב־Chrome.',
   recording: 'מקליטה… לחצו שוב על ⏹ כשסיימתם לשאול.',
   transcribing: 'מתמללת את השאלה…',
 };
 
 /** הקלטה קצרה עם MediaRecorder. מחזיר פונקציית עצירה, וההבטחה מתממשת בקובץ השמע */
-export async function startRecording(maxMs = 15000): Promise<{ stop: () => void; done: Promise<Blob> }> {
+export async function startRecording(maxMs = 15000): Promise<{ stop: () => void; done: Promise<Blob>; peak: () => number }> {
   const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } });
   const mime = pickRecorderMime();
   let rec: MediaRecorder;
@@ -91,10 +95,23 @@ export async function startRecording(maxMs = 15000): Promise<{ stop: () => void;
   } catch {
     rec = new MediaRecorder(stream); // הפורמט שנבחר נדחה בפועל: ברירת המחדל של הדפדפן
   }
+  // מדידת עוצמה בזמן ההקלטה: אם המיקרופון כמעט לא קלט קול, לא שולחים לתמלול (המודל "ממציא" טקסט מרעש)
+  let peakVal = 0; let closeAudio: (() => void) | null = null;
+  try {
+    const AC = (window as any).AudioContext || (window as any).webkitAudioContext;
+    if (AC) {
+      const ac = new AC(); const an = ac.createAnalyser(); an.fftSize = 1024;
+      ac.createMediaStreamSource(stream).connect(an);
+      const buf = new Uint8Array(an.fftSize);
+      const iv = window.setInterval(() => { an.getByteTimeDomainData(buf); for (let i = 0; i < buf.length; i++) peakVal = Math.max(peakVal, Math.abs(buf[i] - 128) / 128); }, 80);
+      closeAudio = () => { clearInterval(iv); try { ac.close(); } catch { /* */ } };
+    }
+  } catch { peakVal = 1; /* אי אפשר למדוד: לא חוסמים */ }
   const chunks: Blob[] = [];
   const done = new Promise<Blob>((resolve, reject) => {
     rec.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
     rec.onstop = () => {
+      closeAudio?.();
       stream.getTracks().forEach(t => t.stop());
       resolve(new Blob(chunks, { type: rec.mimeType || mime || 'audio/webm' }));
     };
@@ -102,29 +119,41 @@ export async function startRecording(maxMs = 15000): Promise<{ stop: () => void;
   });
   rec.start(250);
   const timer = window.setTimeout(() => { if (rec.state !== 'inactive') rec.stop(); }, maxMs);
-  return { stop: () => { clearTimeout(timer); if (rec.state !== 'inactive') rec.stop(); }, done };
+  return { stop: () => { clearTimeout(timer); if (rec.state !== 'inactive') rec.stop(); }, done, peak: () => (closeAudio ? peakVal : 1) };
 }
 
+export type SttKind = 'rate' | 'busy' | 'network' | 'audio' | 'other';
+export class SttError extends Error {
+  kind: SttKind;
+  status?: number;
+  constructor(kind: SttKind, status?: number) { super('stt-' + kind + (status ? '-' + status : '')); this.kind = kind; this.status = status; }
+}
+
+/** תמלול בשרת. עד 3 ניסיונות עם המתנה בין הניסיונות לשגיאות חולפות (עומס/מכסה אצל Google). זורק SttError עם סוג השגיאה */
 export async function transcribe(blob: Blob): Promise<string> {
   const url = sttEndpoint();
-  if (!url) throw new Error('no-endpoint');
-  let lastErr: unknown = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  if (!url) throw new SttError('other');
+  let last: SttError = new SttError('other');
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) await new Promise(r => setTimeout(r, attempt === 1 ? 1200 : 2800));
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 22000);
     try {
-      const ctl = new AbortController();
-      const timer = setTimeout(() => ctl.abort(), 20000);
       const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': blob.type || 'audio/webm' }, body: blob, signal: ctl.signal });
       clearTimeout(timer);
       if (res.ok) {
         const data = await res.json();
         return String(data?.text || '').trim();
       }
-      lastErr = new Error('http-' + res.status);
-      if (res.status !== 429 && res.status < 500) break; // 4xx: לא מנסים שוב
+      if (res.status === 429) last = new SttError('rate', 429);
+      else if (res.status === 413 || res.status === 415) throw new SttError('audio', res.status);
+      else if (res.status >= 500) last = new SttError('busy', res.status);
+      else throw new SttError('other', res.status);
     } catch (e) {
-      lastErr = e;
+      clearTimeout(timer);
+      if (e instanceof SttError && (e.kind === 'audio' || e.kind === 'other')) throw e;
+      if (!(e instanceof SttError)) last = new SttError(typeof navigator !== 'undefined' && navigator.onLine === false ? 'network' : (e as any)?.name === 'AbortError' ? 'busy' : 'network');
     }
-    await new Promise(r => setTimeout(r, 700));
   }
-  throw lastErr;
+  throw last;
 }

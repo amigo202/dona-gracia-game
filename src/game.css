@@ -590,7 +590,10 @@ h1,h2,h3,h4,h5,p{margin:0}
 .dc-chips{display:flex;gap:6px;flex-wrap:wrap;padding:8px 14px 10px;border-top:1px solid #ffffff10;background:#0e1829}
 .dc-chip{background:#ffffff0c;border:1px solid #ffffff20;color:#dde6f2;border-radius:999px;padding:5px 11px;font-size:12px;font-weight:600;transition:background .15s,border-color .15s}
 .dc-chip:hover:not(:disabled){background:#7b3df533;border-color:#b79bff80;color:#fff}
-.dc-note{margin:0;padding:6px 16px;font-size:12px;color:#ffd166;background:#ffd16614;border-top:1px solid #ffd16630}
+.dc-note{margin:0;padding:8px 16px;font-size:13px;line-height:1.5;color:#ffd166;background:#ffd16614;border-top:1px solid #ffd16630}
+.dc-note-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.dc-note-actions button{min-height:44px;padding:8px 16px;border-radius:999px;border:1px solid #ffd16690;background:#ffd1662a;color:#ffe4a3;font-size:14px;font-weight:700;cursor:pointer}
+.dc-note-actions button:disabled{opacity:.5}
 
 .dc-form{display:flex;gap:8px;align-items:center;padding:12px 14px;border-top:1px solid #ffffff18;background:#0b1423}
 .dc-mic{width:44px;height:44px;border-radius:50%;border:1px solid #ffffff28;background:#ffffff12;color:#fff;font-size:18px;display:grid;place-items:center;flex:none;transition:transform .15s,background .15s}

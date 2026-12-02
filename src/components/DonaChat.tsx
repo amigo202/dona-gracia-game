@@ -6,12 +6,14 @@ import {
   suggestedQuestions,
 } from '../game/donaChat';
 import { useSpeech } from '../game/store';
+
 import {
   canRecord,
   getSpeechRecCtor,
   micPermission,
   MSG,
   SpeechRecInstance,
+  SttError,
   startRecording,
   transcribe,
   voiceAvailable,
@@ -33,8 +35,11 @@ export function DonaChat({
   const [busy, setBusy] = useState(false);
   const [listening, setListening] = useState(false);
   const [voiceNote, setVoiceNote] = useState('');
+  const [actions, setActions] = useState<{ label: string; run: () => void }[]>([]);
   const [speakingId, setSpeakingId] = useState<string | null>(null);
 
+  const messagesRef = useRef<ChatMessage[]>([]);
+  messagesRef.current = messages;
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const recRef = useRef<SpeechRecInstance | null>(null);
@@ -51,7 +56,9 @@ export function DonaChat({
   useEffect(() => {
     if (!open) {
       stopVoice();
+      tts.stop();
       setListening(false);
+      setSpeakingId(null);
       return;
     }
     const timer = window.setTimeout(() => inputRef.current?.focus(), 160);
@@ -76,31 +83,40 @@ export function DonaChat({
     };
   }, []); // eslint-disable-line
 
-  const send = async (raw?: string) => {
+  const send = async (raw?: string, isRetry = false) => {
     const text = (raw ?? input).trim();
     if (!text || busy) return;
     setVoiceNote('');
-    const userMsg: ChatMessage = {
-      id: 'u-' + Date.now() + Math.random().toString(36).slice(2, 6),
-      role: 'user',
-      text,
-      station: stationSlug,
-    };
-    const nextHistory = [...messages, userMsg];
-    setMessages(nextHistory);
-    if (raw === undefined) setInput('');
+    setActions([]);
+    let nextHistory: ChatMessage[];
+    if (isRetry) {
+      // שליחה חוזרת: מסירים את הודעת ה"עמוס" ולא מוסיפים שוב את השאלה
+      nextHistory = messagesRef.current.filter(m => !m.id.startsWith('busy-'));
+      setMessages(nextHistory);
+    } else {
+      const userMsg: ChatMessage = {
+        id: 'u-' + Date.now() + Math.random().toString(36).slice(2, 6),
+        role: 'user',
+        text,
+        station: stationSlug,
+      };
+      nextHistory = [...messagesRef.current, userMsg];
+      setMessages(nextHistory);
+      if (raw === undefined) setInput('');
+    }
     setBusy(true);
     try {
-      const { reply } = await askDona(text, nextHistory, stationSlug);
+      const { reply, mode } = await askDona(text, nextHistory, stationSlug);
       setMessages(prev => [
         ...prev,
         {
-          id: 'd-' + Date.now() + Math.random().toString(36).slice(2, 6),
+          id: (mode === 'busy' ? 'busy-' : 'd-') + Date.now() + Math.random().toString(36).slice(2, 6),
           role: 'dona',
           text: reply,
           station: stationSlug,
         },
       ]);
+      if (mode === 'busy') setActions([{ label: '↻ שליחה חוזרת', run: () => void send(text, true) }]);
     } finally {
       setBusy(false);
     }
@@ -115,6 +131,26 @@ export function DonaChat({
     setListening(false);
   };
 
+  // תמלול ושליחה. אם התמלול נכשל, שומרים את ההקלטה ומציעים "שליחה חוזרת" בלי להקליט מחדש
+  const transcribeAndSend = async (blob: Blob) => {
+    setActions([]);
+    setVoiceNote(MSG.transcribing);
+    try {
+      const text = await transcribe(blob);
+      if (text.replace(/[\s.,?!־-]/g, '').length < 2) { setVoiceNote(MSG.noSpeech); return; }
+      setVoiceNote('');
+      void send(text);
+    } catch (e) {
+      const kind = e instanceof SttError ? e.kind : 'other';
+      setVoiceNote(kind === 'rate' ? MSG.sttRate : kind === 'network' ? MSG.sttNetwork : kind === 'busy' ? MSG.sttBusy : MSG.sttFailed);
+      const acts: { label: string; run: () => void }[] = [];
+      if (kind !== 'audio') acts.push({ label: '↻ שליחה חוזרת', run: () => void transcribeAndSend(blob) });
+      // גיבוי נוסף: זיהוי הדיבור של הדפדפן עצמו (בלי שרת ובלי מכסה), אם הוא זמין ולא נפל קודם
+      if (getSpeechRecCtor() && !speechBroken.current) acts.push({ label: '🎙️ נסו זיהוי של הדפדפן', run: () => { setActions([]); setVoiceNote(''); startSpeechPath(0); } });
+      setActions(acts);
+    }
+  };
+
   // גיבוי: הקלטה ותמלול בשרת
   const startRecorderPath = async () => {
     try {
@@ -126,11 +162,8 @@ export function DonaChat({
       recorderRef.current = null;
       setListening(false);
       if (blob.size < 1200) { setVoiceNote(MSG.noSpeech); return; }
-      setVoiceNote(MSG.transcribing);
-      const text = await transcribe(blob);
-      if (!text) { setVoiceNote(MSG.noSpeech); return; }
-      setVoiceNote('');
-      void send(text);
+      if (r.peak() < 0.02) { setVoiceNote(MSG.tooQuiet); return; }
+      await transcribeAndSend(blob);
     } catch (e: any) {
       recorderRef.current = null;
       setListening(false);
@@ -233,6 +266,7 @@ export function DonaChat({
     tapLock.current = now;
     if (!voiceAvailable()) { setVoiceNote(MSG.unsupported); return; }
     setVoiceNote('');
+    setActions([]);
     if (await micPermission() === 'denied') { setVoiceNote(MSG.denied); return; }
     if (getSpeechRecCtor() && !speechBroken.current) startSpeechPath(0);
     else void startRecorderPath();
@@ -287,7 +321,7 @@ export function DonaChat({
               <div className="dc-bubble">
                 {m.role === 'dona' && <span className="dc-who">דונה גרציה</span>}
                 <p>{m.text}</p>
-                {m.role === 'dona' && tts.supported && (
+                {m.role === 'dona' && tts.supported && !m.id.startsWith('busy-') && (
                   <button
                     type="button"
                     className={'dc-speak' + (speakingId === m.id && tts.playing ? ' on' : '')}
@@ -324,10 +358,17 @@ export function DonaChat({
           ))}
         </div>
 
-        {voiceNote && (
-          <p className="dc-note" role="status">
-            {voiceNote}
-          </p>
+        {(voiceNote || tts.note || actions.length > 0) && (
+          <div className="dc-note" role="status">
+            {voiceNote || tts.note}
+            {actions.length > 0 && (
+              <span className="dc-note-actions">
+                {actions.map(a => (
+                  <button key={a.label} type="button" onClick={a.run} disabled={busy}>{a.label}</button>
+                ))}
+              </span>
+            )}
+          </div>
         )}
 
         <form
